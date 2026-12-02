@@ -1,5 +1,7 @@
 import type { CacheData, ReviewData, PullListReview } from "./getDefaultData";
 
+import { getNewPullActivityCutoff } from "./getNewPullActivityCutoff";
+
 type LatestAcc = PullListReview[number];
 
 const sortReviewsByDate = (a: LatestAcc, b: LatestAcc) => {
@@ -45,8 +47,12 @@ export const getReviewStatusUpdate = ({
   const reviewsUpdate = finalPullRequestNumberList.reduce<ReviewStatusUpdate>(
     (acc, prNumber) => {
       // Failed/first hydration must not replay historical reviews on recovery.
-      if (!Object.hasOwn(initialCacheReviews, prNumber)) return acc;
-      const finalReviews = finalCacheReviews[prNumber] || [];
+      const observed = Object.hasOwn(initialCacheReviews, prNumber);
+      const cutoff = observed ? undefined : getNewPullActivityCutoff(initialCache, repositoryName, prNumber);
+      if (!observed && cutoff === undefined) return acc;
+      const reviews = finalCacheReviews[prNumber] || [];
+      const finalReviews = cutoff === undefined ? reviews : reviews.filter(review =>
+        review.submitted_at && Date.parse(review.submitted_at) >= cutoff);
       const initialReviews = initialCacheReviews[prNumber] || [];
 
       const pullRequestData = pullRequestList.find((pr) => {

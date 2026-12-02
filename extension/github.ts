@@ -46,6 +46,7 @@ export async function fetchSnapshot(token: string, signal?: AbortSignal, publish
   // All sign-in types use PR/comment endpoints. /notifications excludes fine-grained PATs and GitHub Apps.
   const activity: Activity[] = [];
   const activitySources: string[] = [];
+  const failedActivitySources: string[] = [];
   let partial = false;
   // Two concurrent comment requests, five recent PRs: bounded cost, never unbounded repository crawling.
   let conversationsChecked = 0;
@@ -59,7 +60,7 @@ export async function fetchSnapshot(token: string, signal?: AbortSignal, publish
       github<Comment[]>(token, `${sources[1]}?per_page=30&sort=updated&direction=desc`, signal),
     ]);
     for (const [index, result] of results.entries()) {
-      if (result.status !== 'fulfilled') { partial = true; continue; }
+      if (result.status !== 'fulfilled') { partial = true; failedActivitySources.push(sources[index]); continue; }
       if (result.value.length === 30) partial = true;
       activitySources.push(sources[index]);
       const ownIds = new Set(result.value.filter(comment => comment.user?.login === login).map(comment => comment.id));
@@ -81,7 +82,8 @@ export async function fetchSnapshot(token: string, signal?: AbortSignal, publish
   }
   const unique = [...new Map(activity.map(item => [item.id, item])).values()].sort((a,b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 50);
   return { login, mine: mine.items.map(pull), reviews: reviews.items.map(pull), reviewed: reviewed.items.map(pull), activity: unique, checkedAt: new Date().toISOString(),
-    reviewsTruncated: reviews.incomplete_results || reviews.total_count > reviews.items.length, reviewedTruncated, activitySources,
+    reviewsTruncated: reviews.incomplete_results || reviews.total_count > reviews.items.length, reviewedTruncated, activitySources, failedActivitySources,
+    conversationDiscoveryIncomplete: conversationSearchFailed || mentioned.incomplete_results,
     truncated: partial || [mine, reviews, reviewed, mentioned].some(result => result.incomplete_results || result.total_count > result.items.length) || mentioned.items.length > 5 };
 }
 
@@ -96,7 +98,7 @@ async function latestComments(token: string, source: string, signal: AbortSignal
     let parsed: URL;
     try { parsed = new URL(url); } catch { return; }
     const page = Number(parsed.searchParams.get('page'));
-    if (parsed.origin === 'https://api.github.com' && parsed.pathname === source && Number.isSafeInteger(page) && page > 1) lastPage = page;
+    if (parsed.origin === 'https://api.github.com' && (parsed.pathname === source || new RegExp(`^/repositories/[1-9]\\d*${source.slice(source.indexOf("/issues/"))}$`).test(parsed.pathname)) && Number.isSafeInteger(page) && page > 1) lastPage = page;
   });
   if (lastPage === 1) return first;
   const last = await github<Comment[]>(token, `${source}${query}&page=${lastPage}`, signal);

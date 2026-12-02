@@ -307,3 +307,20 @@ it('returns the latest activity when a preference reply waits for secure storage
   const reply = await preference;
   expect(reply.ok && reply.state.snapshot).toEqual(latest);
 });
+
+it('recovers the original trial deadline after the local trial write fails', async () => {
+  const { local, send, connect, fetchSnapshot, readSecret } = await setup();
+  const set = local.set.getMockImplementation()!;
+  local.set.mockImplementationOnce(async values => {
+    expect(values.trialEnd).toBeDefined();
+    throw new Error('Temporary storage failure');
+  });
+  expect((await connect()).ok).toBe(false);
+  const saved = await readSecret<{ trialEnd: number }>('github');
+  expect(saved?.trialEnd).toBeGreaterThan(Date.now());
+  expect(fetchSnapshot).not.toHaveBeenCalled();
+  local.set.mockImplementation(set);
+  await send({ type: 'refresh' });
+  expect((await local.get('trialEnd')).trialEnd).toBe(saved?.trialEnd);
+  expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+});

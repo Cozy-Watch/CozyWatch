@@ -1,5 +1,7 @@
 import { CacheData, ExtendedComment } from "./getDefaultData";
 
+import { getNewPullActivityCutoff } from "./getNewPullActivityCutoff";
+
 interface Params {
   repositoryName: string;
   initialCache: CacheData;
@@ -48,7 +50,13 @@ export const getMentions = ({
   const finalIds = new Set(finalMentions.map((m) => m.id));
 
   const addedMentions = finalMentions.filter(
-    (mention) => observedPulls.has(String(mention.pullNumber)) && !initialIds.has(mention.id)
+    (mention) => {
+      if (initialIds.has(mention.id)) return false;
+      const number = String(mention.pullNumber);
+      if (observedPulls.has(number)) return true;
+      const cutoff = getNewPullActivityCutoff(initialCache, repositoryName, number);
+      return cutoff !== undefined && Date.parse(mention.updated_at ?? mention.created_at) >= cutoff;
+    }
   );
 
   const removedMentions = initialMentions.filter(

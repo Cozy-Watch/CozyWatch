@@ -22,3 +22,25 @@ it("retains genuine new activity after observing empty endpoint responses", () =
   expect(getReviewStatusUpdate({ initialCache, finalCache, repositoryName, userId }).newReview.length).toBeGreaterThan(0);
   expect(getMentions({ initialCache, finalCache, repositoryName, username }).addedMentions.length).toBeGreaterThan(0);
 });
+
+it("alerts for recent activity on a PR absent from the last successful repository poll", () => {
+  const { initialCache, finalCache, comments, reviews } = createSyntheticCacheFixture();
+  const cutoff = Date.parse("2026-01-02T00:00:00Z");
+  const recent = "2026-01-03T00:00:00Z";
+  const old = "2026-01-01T00:00:00Z";
+  initialCache.pullListStartedAt = { [repositoryName]: cutoff };
+  initialCache.pullRequestsPerRepo[repositoryName] = { "1": [] };
+  initialCache.mentions[repositoryName] = {};
+  initialCache.reviewPerRepoPerPullNumber[repositoryName] = {};
+  finalCache.mentions[repositoryName] = { "1_1": [
+    { ...comments.added, pullNumber: "1", updated_at: recent },
+    { ...comments.existing, pullNumber: "1", updated_at: old },
+  ] };
+  finalCache.reviewPerRepoPerPullNumber[repositoryName] = { "1": [
+    { ...reviews.newReviewer30, submitted_at: recent },
+    { ...reviews.finalReviewer20Latest, submitted_at: old },
+  ] };
+  const args = { initialCache, finalCache, repositoryName, username, userId };
+  expect(getMentions(args).addedMentions.map(({ id }) => id)).toEqual([comments.added.id]);
+  expect(getReviewStatusUpdate(args).newReview.map(({ reviewId }) => reviewId)).toEqual([reviews.newReviewer30.id]);
+});

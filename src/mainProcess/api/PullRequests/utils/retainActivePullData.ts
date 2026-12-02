@@ -14,6 +14,7 @@ export const retainActivePullData = (cache: CacheData, activeRepositories: reado
   return {
     ...cache,
     pullRequestsPerRepo,
+    ...(cache.pullListStartedAt && { pullListStartedAt: keepEntries(cache.pullListStartedAt, isActive) }),
     etagPerRepo: keepEntries(cache.etagPerRepo, isActive),
     actionsPerRepo: keepEntries(cache.actionsPerRepo, isActive),
     reviewCommentsPerRepo: keepEntries(cache.reviewCommentsPerRepo, isActive),

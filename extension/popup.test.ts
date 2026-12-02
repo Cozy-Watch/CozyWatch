@@ -203,3 +203,20 @@ it('labels cached summary counts as discussion-only until full details are known
   expect(document.body.textContent).toContain('1 discussion comment');
   expect(document.querySelector('.comment-count')!.getAttribute('aria-label')).toContain('Open Details to include inline review comments');
 });
+
+it('preserves keyboard focus on a queue tab during background progress updates', async () => {
+  jest.resetModules(); document.body.innerHTML = '<div id="root"></div>';
+  let changed!: (changes: object, area: string) => void;
+  let current: PublicState = { connected: true, notifications: false, snapshot: {
+    login: 'developer', checkedAt: new Date().toISOString(), truncated: false, mine: [], reviews: [], activity: [],
+  } };
+  Object.assign(globalThis, { chrome: {
+    runtime: { sendMessage: jest.fn(async () => ({ ok: true, state: current })) },
+    storage: { onChanged: { addListener: (listener: typeof changed) => { changed = listener; } } },
+  } });
+  await import('./popup'); await flush();
+  document.getElementById('tab-reviews')!.focus();
+  current = { ...current, refreshProgress: { status: 'running', startedAt: Date.now(), steps: [] } };
+  changed({ refreshProgress: {} }, 'local'); await flush();
+  expect(document.activeElement).toBe(document.getElementById('tab-reviews'));
+});

@@ -2,7 +2,7 @@ import { CLIENT_ID, GITHUB_APP_CLIENT_ID } from '../src/mainProcess/keys';
 import { jsonRequest, UserFacingError } from './network';
 export class DeviceAuthorizationEnded extends UserFacingError {}
 export type AuthMethod = 'oauth' | 'github-app' | 'pat';
-export interface Credential { token: string; method: AuthMethod; refreshToken?: string; expiresAt?: number; refreshExpiresAt?: number }
+export interface Credential { token: string; method: AuthMethod; refreshToken?: string; expiresAt?: number; refreshExpiresAt?: number; trialEnd?: number }
 export interface DeviceFlow { method: Exclude<AuthMethod, 'pat'>; deviceCode: string; userCode: string; expiresAt: number; interval: number; nextPoll: number; credential?: Credential }
 interface Tokens { access_token?: string; refresh_token?: string; expires_in?: number; refresh_token_expires_in?: number; error?: string }
 const clientId = (method: AuthMethod) => method === 'github-app' ? GITHUB_APP_CLIENT_ID : CLIENT_ID;

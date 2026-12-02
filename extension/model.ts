@@ -17,7 +17,7 @@ export interface RefreshStep { id: RefreshStepId; label: string; status: Refresh
 export interface RefreshProgress { status: 'running' | 'completed' | 'failed' | 'skipped'; startedAt: number; finishedAt?: number; message?: string; steps: RefreshStep[] }
 export interface RefreshProgressUpdate { id: RefreshStepId; status: RefreshStepStatus; completed?: number; total?: number }
 export type SnapshotPublisher = ((snapshot: Snapshot) => Promise<void>) & { reportProgress?: (update: RefreshProgressUpdate) => Promise<void> };
-export interface Snapshot { login: string; mine: PullSummary[]; reviews: PullSummary[]; reviewed?: PullSummary[]; activity: Activity[]; checkedAt: string; truncated: boolean; reviewsTruncated?: boolean; reviewedTruncated?: boolean; activityLoading?: boolean; activitySources?: string[] }
+export interface Snapshot { login: string; mine: PullSummary[]; reviews: PullSummary[]; reviewed?: PullSummary[]; activity: Activity[]; checkedAt: string; truncated: boolean; reviewsTruncated?: boolean; reviewedTruncated?: boolean; activityLoading?: boolean; activitySources?: string[]; conversationDiscoveryIncomplete?: boolean; failedActivitySources?: string[] }
 export interface Diagnostic { at: string; code: 'connected' | 'disconnected' | 'refresh-failed' | 'license-unavailable' }
 export interface PublicState {
   diagnostics?: Diagnostic[];

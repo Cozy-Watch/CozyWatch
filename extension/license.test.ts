@@ -28,3 +28,16 @@ it('recognizes an authoritative disabled license with complete product metadata'
   jest.mocked(jsonRequest).mockResolvedValue({ ...valid, valid: false, license_key: { ...valid.license_key, status: 'disabled' } });
   expect((await validateLicense('synthetic-key', new AbortController().signal)).status).toBe('revoked');
 });
+
+it.each([400, 429, 503])('handles HTTP %s with a structured disabled response', async status => {
+  const request = jest.requireActual<typeof import('./network')>('./network').jsonRequest;
+  jest.mocked(jsonRequest).mockImplementationOnce(request);
+  const fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json(
+    { ...valid, valid: false, license_key: { ...valid.license_key, status: 'disabled' } }, { status },
+  ));
+  try {
+    const result = validateLicense('synthetic-key', new AbortController().signal);
+    if (status === 400) await expect(result).resolves.toMatchObject({ status: 'revoked' });
+    else await expect(result).rejects.toThrow();
+  } finally { fetchMock.mockRestore(); }
+});

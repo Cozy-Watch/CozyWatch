@@ -40,6 +40,7 @@ type RunName = string;
 
 export interface CacheData {
   schemaVersion?: 2;
+  pullListStartedAt?: Record<RepositoryName, number>;
   etagPerRepo: {
     [key: RepositoryName]: {
       list?: Record<Page, string>;

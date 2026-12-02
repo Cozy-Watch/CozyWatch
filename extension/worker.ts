@@ -39,13 +39,19 @@ async function activeCredential(epoch: number, signal: AbortSignal, known?: Cred
   const saved = known ?? await readSecret<Credential>('github'); current(epoch);
   if (!saved?.expiresAt || saved.expiresAt >= Date.now() + 60000) return saved;
   const updated = await rotate(saved, signal); current(epoch);
-  await writeSecret('github', updated); current(epoch);
-  return updated;
+  const rotated = { ...updated, trialEnd: saved.trialEnd };
+  await writeSecret('github', rotated); current(epoch);
+  return rotated;
 }
-async function licenseState(): Promise<NonNullable<PublicState['license']>> {
-  const license = await readSecret<License>('license');
+async function preserveTrial(credential: Credential) {
   const { trialEnd } = await chrome.storage.local.get<{ trialEnd?: number }>('trialEnd');
+  if (trialEnd === undefined) await chrome.storage.local.set({ trialEnd: credential.trialEnd ?? Date.now() + 14 * TTL });
+}
+async function licenseState(credential?: Credential): Promise<NonNullable<PublicState['license']>> {
+  const license = await readSecret<License>('license');
   if (license) return { status: license.status, checkedAt: license.checkedAt };
+  const stored = await chrome.storage.local.get<{ trialEnd?: number }>('trialEnd');
+  const trialEnd = stored.trialEnd ?? (credential ?? await readSecret<Credential>('github'))?.trialEnd;
   return { status: !trialEnd || Date.now() < trialEnd ? 'trial' : 'trial-ended', trialEnd };
 }
 async function diagnostic(code: Diagnostic['code']) {
@@ -79,11 +85,12 @@ async function finishRefreshProgress(status: RefreshProgress['status'], message?
       ? progress.steps.map(step => step.status === 'active' ? { ...step, status: 'failed' as const } : step)
       : progress.steps;
   const incompleteStep = status === 'completed' && steps.some(step => step.status === 'failed');
-  const finalMessage = message ?? (incompleteStep ? 'Refresh finished, but one step could not be completed.' : undefined);
+  const finalMessage = message ?? (incompleteStep ? 'A refresh step failed.' : undefined);
   await saveRefreshProgress({ ...progress, status, ...(finalMessage ? { message: finalMessage } : {}), finishedAt: Date.now(), steps });
 }
 async function state(epoch = generation): Promise<PublicState> {
-  const [flow, credential, license] = await Promise.all([readSecret<DeviceFlow>('device'), readSecret<Credential>('github'), licenseState()]);
+  const [flow, credential] = await Promise.all([readSecret<DeviceFlow>('device'), readSecret<Credential>('github')]);
+  const license = await licenseState(credential);
   current(epoch);
   // Secure storage can be slow. Read live activity last so replies cannot roll back a newer refresh.
   const { snapshot, notifications = false, error, diagnostics, refreshProgress } = await chrome.storage.local.get<{ snapshot?: Snapshot; notifications?: boolean; error?: string; diagnostics?: Diagnostic[]; refreshProgress?: RefreshProgress }>(['snapshot', 'notifications', 'error', 'diagnostics', 'refreshProgress']);
@@ -122,11 +129,13 @@ async function commitCredential(credential: Credential, epoch: number, signal: A
   const identity = await github<{ login?: unknown } | null>(credential.token, '/user', signal);
   if (!isGitHubLogin(identity?.login)) throw new UserFacingError('Unexpected GitHub identity.');
   current(epoch);
-  await writeSecret('github', credential); current(epoch);
+  const { trialEnd } = await chrome.storage.local.get<{ trialEnd?: number }>('trialEnd');
+  const committed = { ...credential, trialEnd: trialEnd ?? Date.now() + 14 * TTL };
+  current(epoch);
+  await writeSecret('github', committed); current(epoch);
   await clearAuthorization();
   await chrome.storage.local.remove(['snapshot', 'error', 'baseline']);
-  const { trialEnd } = await chrome.storage.local.get('trialEnd');
-  if (!trialEnd) await chrome.storage.local.set({ trialEnd: Date.now() + 14 * TTL });
+  await preserveTrial(committed);
   await diagnostic('connected');
 }
 async function pruneCache() {
@@ -139,6 +148,7 @@ async function refresh() {
   let credential = await readSecret<Credential>('github');
   current(epoch);
   if (!credential) return;
+  await preserveTrial(credential); current(epoch);
   await beginRefreshProgress();
   const license = await readSecret<License>('license');
   if (license?.status === 'licensed' && Date.now() - license.checkedAt > TTL) {
@@ -148,12 +158,12 @@ async function refresh() {
   }
   const access = await licenseState();
   if (access.status === 'trial-ended' || access.status === 'revoked') {
-    await finishRefreshProgress('skipped', 'GitHub monitoring is paused until an active license is available.');
+    await finishRefreshProgress('skipped', 'Monitoring paused. Activate a license to resume.');
     await chrome.action.setBadgeText({ text: '!' }); return;
   }
   credential = await activeCredential(epoch, signal, credential);
   if (!credential) return;
-  const previous = await chrome.storage.local.get<{ baseline?: NotificationBaseline; snapshot?: Snapshot; notifications?: boolean }>(['baseline', 'snapshot', 'notifications']);
+  const previous = await chrome.storage.local.get<{ baseline?: NotificationBaseline; snapshot?: Snapshot }>(['baseline', 'snapshot']);
   const startedAt = Math.floor(Date.now() / 1000) * 1000;
   const publishQueues: SnapshotPublisher = async queues => {
     current(epoch);
@@ -182,13 +192,15 @@ async function safelyRefresh() {
     await finishRefreshProgress('failed', error instanceof UserFacingError ? error.message : 'Refresh failed. Check your connection or GitHub access.');
     const { snapshot } = await chrome.storage.local.get<{ snapshot?: Snapshot }>('snapshot');
     if (snapshot?.activityLoading) await chrome.storage.local.set({ snapshot: { ...snapshot, activityLoading: false, truncated: true } });
-    await chrome.storage.local.set({ error: error instanceof UserFacingError ? error.message : 'Refresh failed. Check your connection or reconnect GitHub if access expired. Saved data is preserved.' }); await chrome.action.setBadgeText({ text: '!' }); }
+    await chrome.storage.local.set({ error: error instanceof UserFacingError ? error.message : 'Refresh failed. Check your connection or reconnect GitHub.' }); await chrome.action.setBadgeText({ text: '!' }); }
 }
 async function handle(command: Command, epoch: number): Promise<PublicState> {
   await ready; current(epoch);
   const signal = controller.signal;
   if (command.type === 'state') return state(epoch);
   if (command.type === 'disconnect' || command.type === 'reset-vault') {
+    const credential = await readSecret<Credential>('github').catch(() => undefined);
+    if (credential) await preserveTrial(credential);
     if (command.type === 'reset-vault') await resetVault();
     else await removeSecret('github');
     await clearAuthorization();
@@ -204,6 +216,12 @@ async function handle(command: Command, epoch: number): Promise<PublicState> {
   } else if (command.type === 'poll-auth') {
     const flow = await readSecret<DeviceFlow>('device');
     if (flow) {
+      const connected = await readSecret<Credential>('github');
+      if (connected) {
+        await preserveTrial(connected);
+        await clearAuthorization();
+        return state(epoch);
+      }
       try {
         let verified = flow.credential;
         if (verified?.expiresAt && verified.expiresAt <= Date.now() + 60000) {
@@ -252,8 +270,7 @@ async function handle(command: Command, epoch: number): Promise<PublicState> {
     const license = await validateLicense(command.key.trim(), signal); current(epoch);
     if (license.status !== 'licensed') throw new UserFacingError('Invalid, expired, or disabled lifetime license. Check your key or contact purchase help.');
     await writeSecret('license', license); await safelyRefresh();
-  } else if (command.type === 'notifications' && typeof command.enabled === 'boolean') await chrome.storage.local.set({ notifications: command.enabled });
-  else if (command.type === 'clear-cache') await chrome.storage.local.remove('snapshot');
+  } else if (command.type === 'clear-cache') await chrome.storage.local.remove('snapshot');
   else if (command.type === 'refresh') {
     const { snapshot, error } = await state(epoch);
     if (error || !snapshot || snapshot.activityLoading || Date.now() - Date.parse(snapshot.checkedAt) >= 30000) await safelyRefresh();
@@ -276,7 +293,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond: (reply:
   const work = command.type === 'state' ? ready.then(() => state(epoch)) : command.type === 'notifications' && typeof command.enabled === 'boolean'
     ? ready.then(async () => { current(epoch); await chrome.storage.local.set({ notifications: command.enabled }); return state(epoch); })
     : serial(() => handle(command, epoch));
-  void work.then(result => respond({ ok: true, state: result }), error => respond({ ok: false, error: error instanceof UserFacingError ? error.message : 'Could not complete this action. Check access, your key, or your connection. Your saved credentials were not reset.' }));
+  void work.then(result => respond({ ok: true, state: result }), error => respond({ ok: false, error: error instanceof UserFacingError ? error.message : 'Action failed. Check access, your key, or your connection.' }));
   return true;
 });
 async function ensureAlarm() {

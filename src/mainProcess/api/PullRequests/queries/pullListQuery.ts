@@ -30,6 +30,7 @@ export const pullsListQuery = async ({
     const key = `${owner}/${name}`.toLowerCase();
     const oldPages = clientPages.get(key) || [];
     const pages: PullPage[] = [];
+    const startedAt = Math.floor(Date.now() / 1000) * 1000;
     for (let page = 1; ; page++) {
       const old = oldPages[page - 1];
       let value: PullPage;
@@ -61,6 +62,7 @@ export const pullsListQuery = async ({
       ...cache.pullRequestsPerRepo,
       [key]: Object.fromEntries(pages.map((page, index) => [String(index + 1), page.data])),
     };
+    cache.pullListStartedAt = { ...cache.pullListStartedAt, [key]: startedAt };
     cache.etagPerRepo = {
       ...cache.etagPerRepo,
       [key]: { ...cache.etagPerRepo[key], list: Object.fromEntries(pages.flatMap((page, index) => page.etag ? [[String(index + 1), page.etag]] : [])) },

@@ -430,7 +430,12 @@ function activityScreen() {
 }
 function render() {
   const screen = JSON.stringify([view, state.connected, state.license?.status, state.auth?.userCode]);
-  const active = document.activeElement instanceof HTMLInputElement ? document.activeElement : undefined;
+  const focused = document.activeElement;
+  const active = focused instanceof HTMLInputElement ? focused : undefined;
+  const focusKey = (node: HTMLElement) => node.id || node.getAttribute('aria-controls') ||
+    node.getAttribute('href') || node.getAttribute('aria-label') || node.textContent;
+  const restoreFocus = focused instanceof HTMLElement && root.contains(focused) && screen === renderedScreen
+    ? focusKey(focused) : undefined;
   const form = !busy && screen === renderedScreen ? active?.closest('form') : undefined;
   const selection = active && form ? [active.selectionStart, active.selectionEnd] : undefined;
   renderedScreen = screen;
@@ -455,6 +460,10 @@ function render() {
       replacement.replaceWith(form); active.focus({ preventScroll: true });
       if (selection) active.setSelectionRange(selection[0], selection[1]);
     }
+  }
+  if (restoreFocus && !root.contains(document.activeElement)) {
+    [...root.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], summary, input:not(:disabled)')]
+      .find(node => focusKey(node) === restoreFocus)?.focus({ preventScroll: true });
   }
   document.body.scrollTop = scroll;
 }

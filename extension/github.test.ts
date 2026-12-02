@@ -17,7 +17,14 @@ it.each(['developer', 'developer_acme'])('uses bounded PR/comment endpoints and 
   expect(result.activity).toHaveLength(1);
   expect(result.truncated).toBe(true);
   expect(JSON.stringify(result)).not.toMatch(/private context|Must not reach|synthetic-secret/);
-  expect(fetchMock).toHaveBeenCalledTimes(6);
+  const requests = fetchMock.mock.calls.map(([url]) => new URL(String(url)));
+  expect(requests.map(url => url.pathname)).toEqual([
+    '/user', ...Array(4).fill('/search/issues'), '/repos/org/repo/issues/7/comments', '/repos/org/repo/pulls/7/comments',
+  ]);
+  expect(requests.map(url => url.searchParams.get('q')).filter(Boolean)).toEqual([
+    expect.stringContaining('author:'), expect.stringContaining('review-requested:'),
+    expect.stringContaining('reviewed-by:'), expect.stringContaining('involves:'),
+  ]);
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('/notifications'))).toBe(true);
 });
 it('returns a safe expiry message instead of exposing response bodies', async () => {
@@ -32,7 +39,7 @@ it('marks unavailable comment access as partial rather than reporting all caught
   });
   expect((await fetchSnapshot('synthetic-secret')).truncated).toBe(true);
 });
-it('publishes queues early, fetches the newest bounded comment pages, and uses edit timestamps', async () => {
+it.each(['/repos/org/repo', '/repositories/123'])('fetches newest bounded comment pages using %s links', async repoPath => {
   const seen: string[] = [];
   globalThis.fetch = jest.fn(async input => {
     const url = String(input); seen.push(url);
@@ -40,7 +47,7 @@ it('publishes queues early, fetches the newest bounded comment pages, and uses e
     if (url.includes('/issues/7/comments?')) {
       const page = new URL(url).searchParams.get('page');
       const data = page === '3' ? [{ id: 99, body: '@developer edited mention', html_url: 'https://github.com/org/repo/pull/7#issuecomment-99', created_at: '2020-01-01T00:00:00Z', updated_at: '2026-11-09T10:00:00Z', user: { login: 'alice' } }] : [];
-      return new Response(JSON.stringify(data), { headers: page ? {} : { Link: '<https://api.github.com/repos/org/repo/issues/7/comments?page=3>; rel="last"' } });
+      return new Response(JSON.stringify(data), { headers: page ? {} : { Link: `<https://api.github.com${repoPath}/issues/7/comments?page=3>; rel="last"` } });
     }
     if (url.includes('/comments?')) return new Response('[]');
     return new Response(JSON.stringify({ total_count: 1, incomplete_results: false, items: [{ id: 7, number: 7, title: 'PR', html_url: 'https://github.com/org/repo/pull/7', repository_url: 'https://api.github.com/repos/org/repo', updated_at: '' }] }));

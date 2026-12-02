@@ -31,3 +31,15 @@ it('does not replay a known mention when only its display summary improves', () 
   const updated = { ...original, activity: original.activity.map(item => ({ ...item, title: 'Vercel deployment is waiting for team authorization' })) };
   expect(notificationBatch(first.next, updated, 3000).changes).toHaveLength(0);
 });
+
+it.each(['discovery', 'source'])('alerts after a failed %s poll recovers', failure => {
+  const first = notificationBatch(undefined, { ...snapshot(0), activity: [], activitySources: [] }, 1000);
+  const missed = notificationBatch(first.next, {
+    ...snapshot(0), activity: [], activitySources: [],
+    conversationDiscoveryIncomplete: failure === 'discovery',
+    failedActivitySources: failure === 'source' ? [source] : [],
+  }, 3000);
+  const recovered = notificationBatch(missed.next, snapshot(2000), 5000);
+  expect(recovered.changes).toHaveLength(1);
+  expect(notificationBatch(recovered.next, snapshot(2000), 6000).changes).toHaveLength(0);
+});

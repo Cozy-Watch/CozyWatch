@@ -9,7 +9,11 @@ export function notificationBatch(previous: NotificationBaseline | undefined, sn
     const cutoff = baseline.sources[item.source] ?? baseline.startedAt;
     return cutoff !== undefined && Date.parse(item.updatedAt) >= cutoff;
   });
-  const sources = Object.fromEntries(Object.entries({ ...(baseline?.sources ?? {}), ...Object.fromEntries((snapshot.activitySources ?? []).map(source => [source, startedAt])) }).sort((a,b) => b[1] - a[1]).slice(0, 200));
-  const next: NotificationBaseline = { login: snapshot.login, startedAt, sources, seen: [...new Set([...(baseline?.seen ?? []).filter(id => id.includes('@')), ...snapshot.activity.map(version)])].slice(-500) };
+  const recoveredSources = Object.fromEntries((snapshot.failedActivitySources ?? []).flatMap(source => {
+    const cutoff = baseline?.sources[source] ?? baseline?.startedAt;
+    return cutoff === undefined ? [] : [[source, cutoff] as const];
+  }));
+  const sources = Object.fromEntries(Object.entries({ ...(baseline?.sources ?? {}), ...recoveredSources, ...Object.fromEntries((snapshot.activitySources ?? []).map(source => [source, startedAt])) }).sort((a,b) => b[1] - a[1]).slice(0, 200));
+  const next: NotificationBaseline = { login: snapshot.login, startedAt: snapshot.conversationDiscoveryIncomplete ? baseline?.startedAt ?? startedAt : startedAt, sources, seen: [...new Set([...(baseline?.seen ?? []).filter(id => id.includes('@')), ...snapshot.activity.map(version)])].slice(-500) };
   return { changes, next };
 }
