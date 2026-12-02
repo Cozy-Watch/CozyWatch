@@ -11,15 +11,21 @@ export interface PullDetails {
   ci: 'passing' | 'failed' | 'pending' | 'none' | 'unavailable';
 }
 export interface Activity { id: string; source?: string; title: string; reason: string; url: string; updatedAt: string }
-export interface Snapshot { login: string; mine: PullSummary[]; reviews: PullSummary[]; activity: Activity[]; checkedAt: string; truncated: boolean; reviewsTruncated?: boolean; activityLoading?: boolean; activitySources?: string[] }
+export type RefreshStepId = 'account' | 'mine' | 'reviews' | 'reviewed' | 'conversations';
+export type RefreshStepStatus = 'pending' | 'active' | 'completed' | 'failed';
+export interface RefreshStep { id: RefreshStepId; label: string; status: RefreshStepStatus; completed?: number; total?: number }
+export interface RefreshProgress { status: 'running' | 'completed' | 'failed' | 'skipped'; startedAt: number; finishedAt?: number; message?: string; steps: RefreshStep[] }
+export interface RefreshProgressUpdate { id: RefreshStepId; status: RefreshStepStatus; completed?: number; total?: number }
+export type SnapshotPublisher = ((snapshot: Snapshot) => Promise<void>) & { reportProgress?: (update: RefreshProgressUpdate) => Promise<void> };
+export interface Snapshot { login: string; mine: PullSummary[]; reviews: PullSummary[]; reviewed?: PullSummary[]; activity: Activity[]; checkedAt: string; truncated: boolean; reviewsTruncated?: boolean; reviewedTruncated?: boolean; activityLoading?: boolean; activitySources?: string[] }
 export interface Diagnostic { at: string; code: 'connected' | 'disconnected' | 'refresh-failed' | 'license-unavailable' }
 export interface PublicState {
   diagnostics?: Diagnostic[];
-  connected: boolean; notifications: boolean; snapshot?: Snapshot; error?: string;
+  connected: boolean; notifications: boolean; snapshot?: Snapshot; refreshProgress?: RefreshProgress; error?: string;
   auth?: { verifying?: boolean; method: AuthMethod; userCode: string; expiresAt: number; interval: number };
   license?: { status: 'trial' | 'trial-ended' | 'licensed' | 'revoked'; trialEnd?: number; checkedAt?: number };
 }
-export type Command = { type: 'state' | 'refresh' | 'disconnect' | 'cancel-auth' | 'poll-auth' | 'clear-cache' | 'reset-vault' } |
+export type Command = { type: 'state' | 'disconnect' | 'cancel-auth' | 'poll-auth' | 'clear-cache' | 'reset-vault' } | { type: 'refresh'; manual?: boolean } |
   { type: 'connect'; token: string } | { type: 'start-auth'; method: 'oauth' | 'github-app' } |
   { type: 'pull-details'; id: number } | { type: 'license'; key: string } | { type: 'notifications'; enabled: boolean };
 export type Reply = { ok: true; state: PublicState } | { ok: false; error: string };

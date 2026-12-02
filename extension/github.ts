@@ -1,4 +1,4 @@
-import { githubUrl, isGitHubLogin, type Activity, type PullSummary, type Snapshot } from './model';
+import { githubUrl, isGitHubLogin, type Activity, type PullSummary, type Snapshot, type SnapshotPublisher } from './model';
 import { jsonRequest, UserFacingError } from './network';
 type Issue = { id: number; number: number; title: string; html_url: string; repository_url: string; updated_at: string; draft?: boolean; user?: { login: string }; comments?: number; labels?: { name: string }[] };
 type Comment = { id: number; body: string; html_url: string; created_at: string; updated_at?: string; issue_url?: string; user: { login: string } | null; in_reply_to_id?: number };
@@ -8,27 +8,51 @@ export function github<T>(token: string, path: string, signal?: AbortSignal, onH
 }
 const pull = (issue: Issue): PullSummary => ({ id: issue.id, number: issue.number, title: issue.title.slice(0, 500),
   repository: issue.repository_url.split('/').slice(-2).join('/'), url: githubUrl(issue.html_url) ?? 'https://github.com', updatedAt: issue.updated_at, draft: issue.draft ?? false, author: issue.user?.login?.slice(0, 100), comments: issue.comments, labels: issue.labels?.slice(0, 3).map(label => label.name.slice(0, 60)) });
-export async function fetchSnapshot(token: string, signal?: AbortSignal, publishQueues?: (snapshot: Snapshot) => Promise<void>): Promise<Snapshot> {
+export async function fetchSnapshot(token: string, signal?: AbortSignal, publishQueues?: SnapshotPublisher): Promise<Snapshot> {
   signal = signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000);
+  const report = async (update: Parameters<NonNullable<SnapshotPublisher['reportProgress']>>[0]) => {
+    try { await publishQueues?.reportProgress?.(update); } catch { /* Progress must never block GitHub refreshes. */ }
+  };
   const identity = await github<{ login?: unknown } | null>(token, '/user', signal);
   const login = identity?.login;
   if (!isGitHubLogin(login)) throw new UserFacingError('Unexpected GitHub account response.');
+  await report({ id: 'account', status: 'completed' });
   type Search = { items: Issue[]; total_count: number; incomplete_results: boolean };
   const search = (query: string) => github<Search>(token, `/search/issues?q=${encodeURIComponent(query)}&sort=updated&per_page=50`, signal);
-  const [mine, reviews, mentioned] = await Promise.all([
-    search(`is:pr is:open author:${login}`), search(`is:pr is:open review-requested:${login}`),
-    search(`is:pr involves:${login} updated:>=${new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10)}`).catch(() => ({ items: [], total_count: 0, incomplete_results: true })),
+  const searchStep = async (id: 'mine' | 'reviews' | 'reviewed' | 'conversations', query: string) => {
+    await report({ id, status: 'active' });
+    try {
+      const result = await search(query);
+      await report({ id, status: 'completed', completed: result.items.length, total: result.total_count });
+      return result;
+    } catch (error) {
+      await report({ id, status: 'failed' });
+      throw error;
+    }
+  };
+  let conversationSearchFailed = false;
+  const [mine, reviews, reviewed, mentioned] = await Promise.all([
+    searchStep('mine', `is:pr is:open author:${login}`), searchStep('reviews', `is:pr is:open review-requested:${login}`),
+    searchStep('reviewed', `is:pr is:open reviewed-by:${login} -review-requested:${login} -author:${login}`),
+    searchStep('conversations', `is:pr involves:${login} updated:>=${new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10)}`).catch(() => {
+      conversationSearchFailed = true;
+      return { items: [], total_count: 0, incomplete_results: true };
+    }),
   ]);
-  await publishQueues?.({ login, mine: mine.items.map(pull), reviews: reviews.items.map(pull), activity: [], checkedAt: new Date().toISOString(), activityLoading: true, truncated: true, reviewsTruncated: reviews.incomplete_results || reviews.total_count > reviews.items.length });
+  const conversationPulls = mentioned.items.slice(0, 5);
+  if (!conversationSearchFailed) await report({ id: 'conversations', status: conversationPulls.length ? 'active' : 'completed', completed: 0, total: conversationPulls.length });
+  const reviewedTruncated = reviewed.incomplete_results || reviewed.total_count > reviewed.items.length;
+  await publishQueues?.({ login, mine: mine.items.map(pull), reviews: reviews.items.map(pull), reviewed: reviewed.items.map(pull), activity: [], checkedAt: new Date().toISOString(), activityLoading: true, truncated: true, reviewsTruncated: reviews.incomplete_results || reviews.total_count > reviews.items.length, reviewedTruncated });
   // All sign-in types use PR/comment endpoints. /notifications excludes fine-grained PATs and GitHub Apps.
   const activity: Activity[] = [];
   const activitySources: string[] = [];
   let partial = false;
   // Two concurrent comment requests, five recent PRs: bounded cost, never unbounded repository crawling.
-  for (const issue of mentioned.items.slice(0, 5)) {
+  let conversationsChecked = 0;
+  for (const issue of conversationPulls) {
     signal.throwIfAborted();
     const repo = issue.repository_url.match(/^https:\/\/api\.github\.com\/repos\/([\w.-]+\/[\w.-]+)$/)?.[1];
-    if (!repo) { partial = true; continue; }
+    if (!repo) { partial = true; conversationsChecked++; await report({ id: 'conversations', status: conversationsChecked === conversationPulls.length ? 'completed' : 'active', completed: conversationsChecked, total: conversationPulls.length }); continue; }
     const sources = [`/repos/${repo}/issues/${issue.number}/comments`, `/repos/${repo}/pulls/${issue.number}/comments`];
     const results = await Promise.allSettled([
       latestComments(token, sources[0], signal),
@@ -52,11 +76,13 @@ export async function fetchSnapshot(token: string, signal?: AbortSignal, publish
           reason: mention ? 'mention' : reply ? 'reply' : 'comment', url: comment.html_url, updatedAt: comment.updated_at ?? comment.created_at });
       }
     }
+    conversationsChecked++;
+    await report({ id: 'conversations', status: conversationsChecked === conversationPulls.length ? 'completed' : 'active', completed: conversationsChecked, total: conversationPulls.length });
   }
   const unique = [...new Map(activity.map(item => [item.id, item])).values()].sort((a,b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 50);
-  return { login, mine: mine.items.map(pull), reviews: reviews.items.map(pull), activity: unique, checkedAt: new Date().toISOString(),
-    reviewsTruncated: reviews.incomplete_results || reviews.total_count > reviews.items.length, activitySources,
-    truncated: partial || [mine, reviews, mentioned].some(result => result.incomplete_results || result.total_count > result.items.length) || mentioned.items.length > 5 };
+  return { login, mine: mine.items.map(pull), reviews: reviews.items.map(pull), reviewed: reviewed.items.map(pull), activity: unique, checkedAt: new Date().toISOString(),
+    reviewsTruncated: reviews.incomplete_results || reviews.total_count > reviews.items.length, reviewedTruncated, activitySources,
+    truncated: partial || [mine, reviews, reviewed, mentioned].some(result => result.incomplete_results || result.total_count > result.items.length) || mentioned.items.length > 5 };
 }
 
 // Keep a fixed request budget while selecting the newest matching page, not the oldest.

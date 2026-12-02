@@ -1,7 +1,7 @@
 import { notificationBatch, type NotificationBaseline } from './notification-baseline';
 import { UserFacingError, HttpError } from './network';
 /// <reference types="chrome" />
-import { isGitHubLogin, type Command, type Diagnostic, type PublicState, type Reply, type Snapshot } from './model';
+import { isGitHubLogin, type Command, type Diagnostic, type PublicState, type RefreshProgress, type RefreshProgressUpdate, type Reply, type Snapshot, type SnapshotPublisher } from './model';
 import { fetchSnapshot, github } from './github';
 import { fetchPullDetails } from './pull-details';
 import { readSecret, removeSecret, resetVault, writeSecret } from './vault';
@@ -21,6 +21,15 @@ const ready = Promise.all([
 let queue: Promise<unknown> = Promise.resolve();
 let controller = new AbortController();
 let generation = 0;
+let liveRefreshProgress: RefreshProgress | undefined;
+let refreshProgressWrites: Promise<void> = Promise.resolve();
+const refreshSteps: RefreshProgress['steps'] = [
+  { id: 'account', label: 'Confirm GitHub account', status: 'pending' },
+  { id: 'mine', label: 'Search accessible repositories for your open PRs', status: 'pending' },
+  { id: 'reviews', label: 'Search for PRs waiting for your review', status: 'pending' },
+  { id: 'reviewed', label: 'Search for PRs you reviewed', status: 'pending' },
+  { id: 'conversations', label: 'Check recent PR conversations', status: 'pending' },
+];
 function serial<T>(work: () => Promise<T>): Promise<T> {
   const result = queue.catch(() => undefined).then(work); queue = result.then(() => undefined, () => undefined); return result;
 }
@@ -43,14 +52,44 @@ async function diagnostic(code: Diagnostic['code']) {
   const { diagnostics = [] } = await chrome.storage.local.get<{ diagnostics?: Diagnostic[] }>('diagnostics');
   await chrome.storage.local.set({ diagnostics: [...diagnostics, { at: new Date().toISOString(), code }].slice(-200) });
 }
+function saveRefreshProgress(progress: RefreshProgress): Promise<void> {
+  liveRefreshProgress = progress;
+  const write = refreshProgressWrites.catch(() => undefined).then(() => chrome.storage.local.set({ refreshProgress: progress })).then(() => undefined);
+  refreshProgressWrites = write;
+  return write;
+}
+async function beginRefreshProgress() {
+  const startedAt = Date.now();
+  const progress: RefreshProgress = { status: 'running', startedAt, steps: refreshSteps.map(step => ({ ...step, status: step.id === 'account' ? 'active' : 'pending' })) };
+  await saveRefreshProgress(progress);
+}
+async function reportRefreshProgress(update: RefreshProgressUpdate) {
+  const progress = liveRefreshProgress;
+  if (!progress || progress.status !== 'running') return;
+  await saveRefreshProgress({ ...progress, steps: progress.steps.map(step => step.id === update.id
+    ? { ...step, status: update.status, ...(update.completed === undefined ? {} : { completed: update.completed }), ...(update.total === undefined ? {} : { total: update.total }) }
+    : step) });
+}
+async function finishRefreshProgress(status: RefreshProgress['status'], message?: string) {
+  const progress = liveRefreshProgress;
+  if (!progress) return;
+  const steps = status === 'completed'
+    ? progress.steps.map(step => step.status === 'failed' ? step : { ...step, status: 'completed' as const })
+    : status === 'failed'
+      ? progress.steps.map(step => step.status === 'active' ? { ...step, status: 'failed' as const } : step)
+      : progress.steps;
+  const incompleteStep = status === 'completed' && steps.some(step => step.status === 'failed');
+  const finalMessage = message ?? (incompleteStep ? 'Refresh finished, but one step could not be completed.' : undefined);
+  await saveRefreshProgress({ ...progress, status, ...(finalMessage ? { message: finalMessage } : {}), finishedAt: Date.now(), steps });
+}
 async function state(epoch = generation): Promise<PublicState> {
   const [flow, credential, license] = await Promise.all([readSecret<DeviceFlow>('device'), readSecret<Credential>('github'), licenseState()]);
   current(epoch);
   // Secure storage can be slow. Read live activity last so replies cannot roll back a newer refresh.
-  const { snapshot, notifications = false, error, diagnostics } = await chrome.storage.local.get<{ snapshot?: Snapshot; notifications?: boolean; error?: string; diagnostics?: Diagnostic[] }>(['snapshot', 'notifications', 'error', 'diagnostics']);
+  const { snapshot, notifications = false, error, diagnostics, refreshProgress } = await chrome.storage.local.get<{ snapshot?: Snapshot; notifications?: boolean; error?: string; diagnostics?: Diagnostic[]; refreshProgress?: RefreshProgress }>(['snapshot', 'notifications', 'error', 'diagnostics', 'refreshProgress']);
   current(epoch);
   const fresh = snapshot && Date.now() - Date.parse(snapshot.checkedAt) < TTL;
-  return { connected: Boolean(credential), snapshot: fresh ? snapshot : undefined, notifications, error, diagnostics,
+  return { connected: Boolean(credential), snapshot: fresh ? snapshot : undefined, refreshProgress, notifications, error, diagnostics,
     license, auth: flow && (flow.credential || flow.expiresAt > Date.now()) ? { verifying: Boolean(flow.credential), method: flow.method, userCode: flow.userCode, expiresAt: flow.expiresAt, interval: flow.interval } : undefined };
 }
 async function authBadge() {
@@ -100,6 +139,7 @@ async function refresh() {
   let credential = await readSecret<Credential>('github');
   current(epoch);
   if (!credential) return;
+  await beginRefreshProgress();
   const license = await readSecret<License>('license');
   if (license?.status === 'licensed' && Date.now() - license.checkedAt > TTL) {
     // An outage is never revocation. Only a successful, authoritative validation changes entitlement.
@@ -107,20 +147,26 @@ async function refresh() {
     catch { if (signal.aborted) return; await diagnostic('license-unavailable'); }
   }
   const access = await licenseState();
-  if (access.status === 'trial-ended' || access.status === 'revoked') { await chrome.action.setBadgeText({ text: '!' }); return; }
+  if (access.status === 'trial-ended' || access.status === 'revoked') {
+    await finishRefreshProgress('skipped', 'GitHub monitoring is paused until an active license is available.');
+    await chrome.action.setBadgeText({ text: '!' }); return;
+  }
   credential = await activeCredential(epoch, signal, credential);
   if (!credential) return;
   const previous = await chrome.storage.local.get<{ baseline?: NotificationBaseline; snapshot?: Snapshot; notifications?: boolean }>(['baseline', 'snapshot', 'notifications']);
   const startedAt = Math.floor(Date.now() / 1000) * 1000;
-  const snapshot = await fetchSnapshot(credential.token, signal, async queues => {
+  const publishQueues: SnapshotPublisher = async queues => {
     current(epoch);
     const partial = { ...queues, activity: previous.snapshot?.login === queues.login ? previous.snapshot.activity : [] };
     if (new TextEncoder().encode(JSON.stringify(partial)).length > 500_000) throw new UserFacingError('Cache limit reached. Saved data was preserved.');
     await chrome.storage.local.set({ snapshot: partial });
-  }); current(epoch);
+  };
+  publishQueues.reportProgress = reportRefreshProgress;
+  const snapshot = await fetchSnapshot(credential.token, signal, publishQueues); current(epoch);
   if (new TextEncoder().encode(JSON.stringify(snapshot)).length > 500_000) throw new UserFacingError('Cache limit reached. Saved data was preserved.');
   const { changes, next } = notificationBatch(previous.baseline, snapshot, startedAt);
   await chrome.storage.local.set({ snapshot, baseline: next });
+  await finishRefreshProgress('completed');
   await chrome.storage.local.remove('error');
   await chrome.action.setBadgeText({ text: snapshot.reviews.length ? `${snapshot.reviews.length}${snapshot.reviewsTruncated ? '+' : ''}` : snapshot.reviewsTruncated ? '·' : '' });
   await chrome.action.setBadgeBackgroundColor({ color: '#6551a8' });
@@ -133,6 +179,7 @@ async function safelyRefresh() {
   const epoch = generation;
   try { await refresh(); }
   catch (error) { if (epoch !== generation) return; await diagnostic('refresh-failed');
+    await finishRefreshProgress('failed', error instanceof UserFacingError ? error.message : 'Refresh failed. Check your connection or GitHub access.');
     const { snapshot } = await chrome.storage.local.get<{ snapshot?: Snapshot }>('snapshot');
     if (snapshot?.activityLoading) await chrome.storage.local.set({ snapshot: { ...snapshot, activityLoading: false, truncated: true } });
     await chrome.storage.local.set({ error: error instanceof UserFacingError ? error.message : 'Refresh failed. Check your connection or reconnect GitHub if access expired. Saved data is preserved.' }); await chrome.action.setBadgeText({ text: '!' }); }
@@ -190,14 +237,14 @@ async function handle(command: Command, epoch: number): Promise<PublicState> {
     const access = await licenseState();
     if (['trial-ended', 'revoked'].includes(access.status)) throw new UserFacingError('Activate a license to resume GitHub monitoring.');
     const { snapshot } = await chrome.storage.local.get<{ snapshot?: Snapshot }>('snapshot');
-    const item = snapshot && [...snapshot.mine, ...snapshot.reviews].find(item => item.id === command.id);
+    const item = snapshot && [...snapshot.mine, ...snapshot.reviews, ...(snapshot.reviewed ?? [])].find(item => item.id === command.id);
     if (!item || !snapshot || Date.now() - Date.parse(snapshot.checkedAt) > TTL) throw new UserFacingError('Refresh activity before loading this pull request.');
     if (item.details && Date.now() - item.details.checkedAt < 5 * 60000) return state(epoch);
     const credential = await activeCredential(epoch, signal);
     if (!credential) throw new UserFacingError('Reconnect GitHub to load details.');
     const details = await fetchPullDetails(credential.token, item, signal); current(epoch);
     const update = (items: Snapshot['mine']) => items.map(pull => pull.id === item.id ? { ...pull, details } : pull);
-    const next = { ...snapshot, mine: update(snapshot.mine), reviews: update(snapshot.reviews) };
+    const next = { ...snapshot, mine: update(snapshot.mine), reviews: update(snapshot.reviews), reviewed: update(snapshot.reviewed ?? []) };
     if (new TextEncoder().encode(JSON.stringify(next)).length > 500_000) throw new UserFacingError('Cache limit reached. Refresh activity and try again.');
     await chrome.storage.local.set({ snapshot: next });
   } else if (command.type === 'license') {
@@ -210,6 +257,11 @@ async function handle(command: Command, epoch: number): Promise<PublicState> {
   else if (command.type === 'refresh') {
     const { snapshot, error } = await state(epoch);
     if (error || !snapshot || snapshot.activityLoading || Date.now() - Date.parse(snapshot.checkedAt) >= 30000) await safelyRefresh();
+    else if (command.manual) {
+      const age = Math.max(0, Date.now() - Date.parse(snapshot.checkedAt));
+      const seconds = Math.max(1, Math.ceil((30000 - age) / 1000));
+      await saveRefreshProgress({ status: 'skipped', startedAt: Date.now(), finishedAt: Date.now(), message: `GitHub was checked recently. Try again in about ${seconds} seconds.`, steps: [] });
+    }
   } else throw new UserFacingError('Invalid request.');
   current(epoch); return state(epoch);
 }

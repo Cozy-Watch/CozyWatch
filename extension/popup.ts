@@ -1,10 +1,10 @@
 /// <reference types="chrome" />
 import { LICENSE_URL, CUSTOMER_ORDERS_URL, PURCHASE_HELP_URL, OPEN_SOURCE_CONTACT_URL } from '../src/shared/purchaseLinks';
 import { icon, type IconName } from './icons';
-import { githubUrl, type Command, type PublicState, type Reply, type PullSummary, type Activity } from './model';
+import { githubUrl, type Command, type PublicState, type Reply, type PullSummary, type Activity, type RefreshStep } from './model';
 
 type View = 'home' | 'settings' | 'license' | 'pat';
-type Feed = 'reviews' | 'mine' | 'mentions';
+type Feed = 'reviews' | 'reviewed' | 'mine' | 'mentions';
 const root = document.getElementById('root')!;
 let state: PublicState = { connected: false, notifications: false };
 let view: View = 'home';
@@ -22,8 +22,10 @@ let pendingActions = 0;
 let stateUpdateRequested = false;
 let refreshingState = false;
 let renderedScreen = '';
+let showRefreshDetails = false;
+let refreshRequestedAt = 0;
 function visualState(value: PublicState) {
-  return JSON.stringify([value.connected, value.notifications, value.error, value.license, value.auth, value.snapshot]);
+  return JSON.stringify([value.connected, value.notifications, value.error, value.license, value.auth, value.snapshot, value.refreshProgress]);
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, text = '', className = '') {
@@ -269,6 +271,7 @@ function pullRow(item: PullSummary) {
   const statuses = element('div', '', 'card-statuses');
   if (item.draft) statuses.append(element('span', 'Draft', 'status-chip'));
   if (feed === 'reviews') statuses.append(element('span', 'Your review requested', 'status-chip'));
+  if (feed === 'reviewed') statuses.append(element('span', 'Reviewed by you', 'status-chip'));
   for (const label of item.labels ?? []) statuses.append(element('span', label, 'status-chip'));
   if (item.details) {
     if (item.details.mergeConflict === true) {
@@ -313,19 +316,71 @@ function activityRow(item: Activity) {
   node.append(avatar, element('span', item.title));
   return node;
 }
+function refreshProgressPanel() {
+  const savedProgress = state.refreshProgress;
+  if (!showRefreshDetails && savedProgress?.status !== 'running') return null;
+  const progress = showRefreshDetails && (!savedProgress || savedProgress.startedAt < refreshRequestedAt) ? undefined : savedProgress;
+  const panel = element('section', '', 'refresh-progress');
+  const heading = row(element('h3', 'What’s refreshing?'), element('span', progress?.status === 'running' || !progress ? 'In progress' : progress.status === 'completed' ? 'Complete' : progress.status === 'failed' ? 'Stopped' : 'Skipped', 'refresh-state'));
+  panel.append(heading);
+  let description = 'Starting the GitHub refresh…';
+  if (progress?.status === 'running') description = 'Working through these steps now.';
+  if (progress?.status === 'completed') description = progress.message ?? 'Everything finished. PR searches cover repositories this connection can access.';
+  if (progress?.status === 'failed') description = progress.message ?? 'Refresh stopped before all steps finished.';
+  if (progress?.status === 'skipped') description = progress.message ?? 'No GitHub request was sent.';
+  panel.append(element('p', description, 'muted'));
+  if (progress?.steps.length) {
+    const list = element('ol', '', 'refresh-steps');
+    list.setAttribute('aria-live', 'polite');
+    for (const step of progress.steps) list.append(refreshStepRow(step));
+    panel.append(list);
+  }
+  if (progress?.status === 'running' || progress?.status === 'completed' || progress?.status === 'failed') {
+    panel.append(element('p', 'Recent conversation checks cover up to 5 PRs.', 'muted'));
+  }
+  return panel;
+}
+function refreshStepRow(step: RefreshStep) {
+  const item = element('li', '', `refresh-step ${step.status}`);
+  item.dataset.status = step.status;
+  const mark = element('span', step.status === 'completed' ? '✓' : step.status === 'failed' ? '!' : step.status === 'active' ? '◌' : '·', 'refresh-mark');
+  mark.setAttribute('aria-hidden', 'true');
+  item.append(mark, element('span', step.label));
+  if (step.completed !== undefined) {
+    let count = `${step.completed} found`;
+    if (step.id === 'conversations' && step.total !== undefined) count = `${step.completed} of ${step.total} PRs`;
+    else if (step.total !== undefined && step.total > step.completed) count = `Showing ${step.completed} of ${step.total}`;
+    item.append(element('span', count, 'refresh-count'));
+  } else if (step.status === 'active') item.append(element('span', 'Checking…', 'refresh-count'));
+  return item;
+}
+function requestRefresh() {
+  showRefreshDetails = true;
+  refreshRequestedAt = Date.now();
+  render();
+  void send({ type: 'refresh', manual: true });
+}
 function activityScreen() {
   const snapshot = state.snapshot;
   if (!snapshot) {
-    root.append(hero('GitHub connected.', state.error ? 'Try refreshing to load your activity.' : 'Your activity will appear as soon as the first sync finishes.'), button('Refresh activity', () => void send({ type: 'refresh' }), 'button primary')); return;
+    const progress = refreshProgressPanel();
+    if (progress) root.append(progress);
+    root.append(hero('GitHub connected.', state.error ? 'Try refreshing to load your activity.' : 'Your activity will appear as soon as the first sync finishes.'), button('Refresh activity', requestRefresh, 'button primary')); return;
   }
+  const reviewedItems = snapshot.reviewed ?? [];
   const reviewComplete = snapshot.reviewsTruncated === false || (!snapshot.truncated && !snapshot.reviewsTruncated);
+  const reviewedComplete = snapshot.reviewedTruncated === false || (snapshot.reviewedTruncated === undefined && !snapshot.truncated && snapshot.reviewed !== undefined);
   const cleared = !snapshot.reviews.length && reviewComplete && !state.error && Date.now() - Date.parse(snapshot.checkedAt) < 5 * 60000;
-  root.append(row(element('h2', feed === 'mine' ? 'Your pull requests.' : feed === 'mentions' ? 'Mentions for you.' : cleared ? 'You have some breathing room.' : 'Here’s what needs you.'), button('', () => void send({ type: 'refresh' }), 'icon-button refresh')));
+  const reviewedCleared = !reviewedItems.length && reviewedComplete && !state.error && Date.now() - Date.parse(snapshot.checkedAt) < 5 * 60000;
+  root.append(row(element('h2', feed === 'mine' ? 'Your pull requests.' : feed === 'reviewed' ? 'PRs you reviewed.' : feed === 'mentions' ? 'Mentions for you.' : cleared ? 'You have some breathing room.' : 'Here’s what needs you.'), button('', requestRefresh, 'icon-button refresh')));
   root.querySelector('.refresh')?.append(icon('refresh'));
   root.querySelector('.refresh')?.setAttribute('aria-label', 'Refresh activity');
+  root.querySelector('.refresh')?.setAttribute('title', 'Refresh GitHub activity');
+  const refreshPanel = refreshProgressPanel();
+  if (refreshPanel) root.append(refreshPanel);
   const tabs = element('div', '', 'tabs'); tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', 'GitHub activity');
   const mentions = snapshot.activity.filter(item => item.reason === 'mention');
-  const entries: [Feed, string, number][] = [['reviews', 'Review', snapshot.reviews.length], ['mine', 'My PRs', snapshot.mine.length], ['mentions', 'Mentions', mentions.length]];
+  const entries: [Feed, string, number][] = [['reviews', 'Review', snapshot.reviews.length], ['reviewed', 'Reviewed', reviewedItems.length], ['mine', 'My PRs', snapshot.mine.length], ['mentions', 'Mentions', mentions.length]];
   for (const [value, label, count] of entries) {
     const tab = button('', () => { feed = value; render(); root.querySelector<HTMLButtonElement>(`[data-feed="${value}"]`)?.focus(); }, 'tab');
     tab.id = `tab-${value}`; tab.dataset.feed = value;
@@ -336,7 +391,7 @@ function activityScreen() {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
     const index = entries.findIndex(([value]) => value === feed);
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? 2 : (index + (event.key === 'ArrowRight' ? 1 : 2)) % 3;
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? entries.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : entries.length - 1)) % entries.length;
     feed = entries[next][0]; render(); root.querySelector<HTMLButtonElement>(`[data-feed="${feed}"]`)?.focus();
   });
   root.append(tabs);
@@ -344,13 +399,23 @@ function activityScreen() {
   if (feed === 'reviews' && cleared) {
     const success = element('div', '', 'quiet-success'); success.append(icon('check', 'success-mark'), element('h3', 'Your review queue is clear.'), element('p', 'No one is waiting on your review.', 'secondary')); panel.append(success);
   }
+  if (feed === 'reviewed' && reviewedCleared) panel.append(element('p', 'No open PRs you reviewed are waiting on someone else.', 'secondary'));
   if (feed === 'mentions') {
     for (const item of mentions) { const node = activityRow(item); if (node) panel.append(node); }
     if (!mentions.length) panel.append(element('p', snapshot.activityLoading && !state.error ? 'Checking conversations for mentions…' : state.error ? 'Mentions could not be updated. Try refreshing.' : snapshot.truncated ? 'No mentions in the available sample. Some conversations were not checked.' : 'No mentions in the conversations checked.', 'secondary'));
   } else {
-    const items = feed === 'mine' ? snapshot.mine : snapshot.reviews;
+    const items = feed === 'mine' ? snapshot.mine : feed === 'reviewed' ? reviewedItems : snapshot.reviews;
     for (const item of items) { const node = pullRow(item); if (node) panel.append(node); }
-    if (!items.length && !(feed === 'reviews' && cleared)) panel.append(element('p', feed === 'reviews' ? 'No review requests in the last available results.' : state.error || snapshot.truncated ? 'No items in the last available results.' : 'No open pull requests.', 'secondary'));
+    if (!items.length && !(feed === 'reviews' && cleared) && !(feed === 'reviewed' && reviewedCleared)) {
+      let emptyMessage = 'No open pull requests.';
+      if (feed === 'reviews') emptyMessage = 'No review requests in the last available results.';
+      else if (feed === 'reviewed') {
+        emptyMessage = state.error || snapshot.reviewedTruncated || snapshot.reviewed === undefined
+          ? 'Reviewed PRs could not be fully loaded.'
+          : 'No reviewed PRs in the available results.';
+      } else if (state.error || snapshot.truncated) emptyMessage = 'No items in the last available results.';
+      panel.append(element('p', emptyMessage, 'secondary'));
+    }
   }
   root.append(panel);
   const conversations = element('section'); conversations.append(element('h3', 'Recent conversations', 'section-label'));
@@ -360,7 +425,7 @@ function activityScreen() {
   if (feed !== 'mentions') root.append(element('hr'), conversations);
   const updated = new Date(snapshot.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   root.append(footer(element('p', `@${snapshot.login} · Updated ${updated}`, 'muted'),
-    ...(snapshot.truncated ? [element('p', 'Showing a limited activity sample. Some conversations may be missing.', 'muted')] : []),
+    ...(snapshot.truncated ? [element('p', 'Showing a limited activity sample. Some results may be missing.', 'muted')] : []),
     ...(state.license?.status === 'trial' ? [button(`${daysLeft()} trial days left · License options`, () => navigate('license'), 'text-link')] : [])));
 }
 function render() {
@@ -371,7 +436,10 @@ function render() {
   renderedScreen = screen;
   const scroll = document.documentElement.scrollTop || document.body.scrollTop;
   root.replaceChildren(header()); root.setAttribute('aria-busy', String(busy));
-  if (busy || notice) { const status = element('p', busy ? 'Working…' : notice, 'status'); status.setAttribute('role', 'status'); root.append(status); }
+  if (busy || notice) {
+    const working = busy && state.refreshProgress?.status === 'running' ? 'Refreshing GitHub…' : 'Working…';
+    const status = element('p', busy ? working : notice, 'status'); status.setAttribute('role', 'status'); root.append(status);
+  }
   if (state.error) { const alert = element('p', state.error, 'error'); alert.setAttribute('role', 'alert'); root.append(alert); }
   if (view === 'settings') settingsScreen();
   else if (view === 'license') licenseScreen();
@@ -406,6 +474,6 @@ async function refreshPublicState() {
   } finally { refreshingState = false; }
 }
 chrome.storage?.onChanged?.addListener((changes, area) => {
-  if (area === 'local' && ['snapshot', 'notifications', 'error', 'trialEnd'].some(key => key in changes)) void refreshPublicState();
+  if (area === 'local' && ['snapshot', 'notifications', 'error', 'trialEnd', 'refreshProgress'].some(key => key in changes)) void refreshPublicState();
 });
 window.addEventListener('pagehide', () => clearTimeout(timer));
