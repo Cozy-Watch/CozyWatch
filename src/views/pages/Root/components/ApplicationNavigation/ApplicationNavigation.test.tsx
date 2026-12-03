@@ -8,7 +8,13 @@ import { usePullRequest } from "../../../../hooks/usePullRequests";
 import { ApplicationNavigation } from "./ApplicationNavigation";
 
 jest.mock("@tanstack/react-router", () => ({
-  Link: ({ to, ...props }: { to: string }) => <a href={to} {...props} />,
+  Link: ({
+    to,
+    search,
+    ...props
+  }: { to: string; search?: Record<string, string> }) => (
+    <a href={search ? `${to}?${new URLSearchParams(search)}` : to} {...props} />
+  ),
   useLocation: jest.fn(),
 }));
 
@@ -73,7 +79,9 @@ describe("ApplicationNavigation", () => {
     expect(container.textContent).toContain("99+");
     expect(container.querySelectorAll('a[aria-current="page"]')).toHaveLength(1);
     expect(container.querySelector('a[href="/overview"]')).not.toBeNull();
-    expect(container.querySelectorAll(".desktop-classic-tab")).toHaveLength(4);
+    expect(
+      container.querySelector('a.desktop-classic-tab[href="/settings?tab=repositories"]')?.textContent,
+    ).toContain("Repositories");
     expect(container.querySelector(".desktop-classic-tabs")).not.toBeNull();
   });
 

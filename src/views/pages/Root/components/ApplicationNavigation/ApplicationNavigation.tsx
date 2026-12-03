@@ -150,6 +150,15 @@ export const ApplicationNavigation = ({
             <CountBadge count={mentionsCount} isLoading={isFetching} />
           </Link>
         </TabNav.Link>
+        <TabNav.Link asChild>
+          <Link
+            className="desktop-classic-tab"
+            to="/settings"
+            search={{ tab: "repositories" }}
+          >
+            Repositories
+          </Link>
+        </TabNav.Link>
       </TabNav.Root>
 
       {scope && (
