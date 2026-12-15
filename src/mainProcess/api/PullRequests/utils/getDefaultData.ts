@@ -71,6 +71,7 @@ export interface CacheData {
 
   mentions: Record<RepositoryName, Record<Page, ListCommentsData>>;
   reviewCommentsPerRepo: Record<RepositoryName, ReviewComment[]>;
+  reviewCommentsSyncedAt?: Record<RepositoryName, number>;
 
   flatPullRequests: PullRequestList;
 }

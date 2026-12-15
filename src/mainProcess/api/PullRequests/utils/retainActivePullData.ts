@@ -18,6 +18,7 @@ export const retainActivePullData = (cache: CacheData, activeRepositories: reado
     etagPerRepo: keepEntries(cache.etagPerRepo, isActive),
     actionsPerRepo: keepEntries(cache.actionsPerRepo, isActive),
     reviewCommentsPerRepo: keepEntries(cache.reviewCommentsPerRepo, isActive),
+    ...(cache.reviewCommentsSyncedAt && { reviewCommentsSyncedAt: keepEntries(cache.reviewCommentsSyncedAt, isActive) }),
     reviewPerRepoPerPullNumber: Object.fromEntries(
       Object.entries(cache.reviewPerRepoPerPullNumber).filter(([repo]) => isActive(repo))
         .map(([repo, reviews]) => [repo, keepEntries(reviews, number => openPulls.get(repo.toLowerCase())?.has(number) ?? false)]),
